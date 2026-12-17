@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en-us">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <title>Mingle</title>
+    <link rel="stylesheet" href="TemplateData/style.css">
+  
+  </head>
+  <body>
+
+    <!-- Экран-заглушка -->
+    <div id="game-wrapper">
+      <div id="cover-screen">
+        <div class="cover-content">
+          <span class="cover-icon">🎮</span>
+          <p class="cover-text">Наведи курсор, чтобы играть</p>
+        </div>
+      </div>
+
+      <!-- Игровой контейнер -->
+      <div id="unity-container" class="unity-desktop">
+        <canvas id="unity-canvas"></canvas>
+        <div id="unity-loading-bar">
+          <div id="unity-progress-bar-empty">
+            <div id="unity-progress-bar-full"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      // === Блокировка Netlify Badge ===
+      (function() {
+        // 1. Скрываем через CSS навсегда
+        var style = document.createElement('style');
+        style.textContent = 'a[href*="netlify.com"][target="_blank"], a[aria-label*="Netlify"], [id*="netlify"], [class*="netlify"] { display: none !important; width: 0 !important; height: 0 !important; overflow: hidden !important; opacity: 0 !important; pointer-events: none !important; position: absolute !important; }';
+        document.head.appendChild(style);
+
+        // 2. MutationObserver — ловим и удаляем badge когда он появляется
+        var observer = new MutationObserver(function(mutations) {
+          mutations.forEach(function(mutation) {
+            mutation.addedNodes.forEach(function(node) {
+              if (node.nodeType === 1) {
+                // Проверяем сам элемент и его детей
+                var el = node;
+                if (el.tagName === 'A' || el.id || el.className) {
+                  var text = (el.textContent || '') + (el.innerHTML || '');
+                  var href = el.href || '';
+                  if (text.indexOf('Netlify') !== -1 || 
+                      href.indexOf('netlify.com') !== -1 ||
+                      (el.id && el.id.toLowerCase().indexOf('netlify') !== -1) ||
+                      (el.className && typeof el.className === 'string' && el.className.toLowerCase().indexOf('netlify') !== -1)) {
+                    el.style.display = 'none';
+                    el.remove();
+                  }
+                }
+                // Проверяем детей
+                if (node.querySelectorAll) {
+                  var links = node.querySelectorAll('a');
+                  for (var i = 0; i < links.length; i++) {
+                    if ((links[i].href && links[i].href.indexOf('netlify') !== -1) || 
+                        (links[i].textContent && links[i].textContent.indexOf('Netlify') !== -1)) {
+                      links[i].style.display = 'none';
+                      links[i].remove();
+                    }
+                  }
+                }
+              }
+            });
+          });
+        });
+
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+
+        // 3. Периодически чистим (на случай если badge появляется позже)
+        setInterval(function() {
+          var links = document.querySelectorAll('a');
+          for (var i = 0; i < links.length; i++) {
+            if ((links[i].href && links[i].href.indexOf('netlify') !== -1) || 
+                (links[i].textContent && links[i].textContent.indexOf('Netlify') !== -1)) {
+              links[i].remove();
+            }
+          }
+        }, 2000);
+      })();
+    </script>
+
+    <!-- Заглушка звука + запуск по наведению -->
+    <script>
+      var buildUrl = "Build";
+      var loaderUrl = buildUrl + "/mingle.loader.js";
+      var config = {
+        dataUrl: buildUrl + "/mingle.data.gz",
+        frameworkUrl: buildUrl + "/mingle.framework.js.gz",
+        codeUrl: buildUrl + "/mingle.wasm.gz",
+        streamingAssetsUrl: "StreamingAssets",
+        companyName: "Cookiecrayon",
+        productName: "mingle",
+        productVersion: "1.1",
+      };
+
+      var container = document.querySelector("#unity-container");
+      var canvas = document.querySelector("#unity-canvas");
+      var loadingBar = document.querySelector("#unity-loading-bar");
+      var progressBarFull = document.querySelector("#unity-progress-bar-full");
+      var coverScreen = document.getElementById("cover-screen");
+      var gameStarted = false;
+
+      loadingBar.style.display = "block";
+
+      // === Заглушка звука — без Proxy, через перехват после запуска Unity ===
+      function muteUnityAudio(unityInstance) {
+        try {
+          // Глушим все AudioListener и AudioSource в сцене
+          var listeners = document.getElementsByTagName('audio');
+          for (var i = 0; i < listeners.length; i++) {
+            listeners[i].volume = 0;
+            listeners[i].muted = true;
+          }
+
+          // Глушим через Unity SendMessage — разные варианты имён
+          var audioTargets = [
+            'AudioListener', '_AudioManager', 'AudioManager', 
+            'SoundManager', 'SFXManager', 'MusicPlayer',
+            'AudioSource', 'Main Camera'
+          ];
+          
+          for (var j = 0; j < audioTargets.length; j++) {
+            try { unityInstance.SendMessage(audioTargets[j], 'SetVolume', 0); } catch(e) {}
+            try { unityInstance.SendMessage(audioTargets[j], 'Mute'); } catch(e) {}
+          }
+
+          // Глушим через Web Audio API если доступен
+          if (unityInstance.Module && unityInstance.Module.audioContext) {
+            unityInstance.Module.audioContext.destination.gain.value = 0;
+          }
+        } catch(e) { 
+          console.log('Mute attempt:', e); 
+        }
+      }
+
+      // Перехватываем AudioContext после создания Unity — не ломаем инициализацию
+      var _audioMuted = false;
+      function muteAudioContexts() {
+        if (_audioMuted) return;
+        _audioMuted = true;
+        
+        try {
+          // Перебираем все возможные AudioContext instances через monkey-patch
+          var origConnect = AudioNode.prototype.connect;
+          AudioNode.prototype.connect = function(destination) {
+            // Если подключаются к destination (выход на speakers) — не даём
+            if (destination === this.context.destination) {
+              return origConnect.call(this, 
+                this.context.createGain());  // подключаем к пустому gain
+            }
+            return origConnect.apply(this, arguments);
+          };
+        } catch(e) {}
+
+        try {
+          // Глушим все HTML audio элементы
+          var audios = document.querySelectorAll('audio');
+          for (var i = 0; i < audios.length; i++) {
+            audios[i].volume = 0;
+            audios[i].muted = true;
+          }
+        } catch(e) {}
+      }
+
+      var script = document.createElement("script");
+      script.src = loaderUrl;
+      script.onload = () => {
+        createUnityInstance(canvas, config, (progress) => {
+          progressBarFull.style.width = 100 * progress + "%";
+        }).then((unityInstance) => {
+          loadingBar.style.display = "none";
+
+          // Глушим звук несколькими способами
+          muteUnityAudio(unityInstance);
+          setTimeout(() => muteUnityAudio(unityInstance), 500);
+          setTimeout(() => muteUnityAudio(unityInstance), 2000);
+          setTimeout(() => muteAudioContexts(), 1000);
+
+          // === Запуск по наведению курсора ===
+          var wrapper = document.getElementById('game-wrapper');
+
+          function startGame() {
+            if (gameStarted) return;
+            gameStarted = true;
+
+            coverScreen.style.opacity = '0';
+            setTimeout(() => {
+              coverScreen.style.display = 'none';
+            }, 500);
+
+            canvas.focus();
+            canvas.click();
+          }
+
+          wrapper.addEventListener('mouseenter', startGame);
+          wrapper.addEventListener('mousemove', function() {
+            if (!gameStarted) startGame();
+          });
+
+        }).catch((message) => {
+          console.error(message);
+        });
+      };
+      document.body.appendChild(script);
+    </script>
+  </body>
+</html>
